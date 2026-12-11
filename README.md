@@ -447,6 +447,7 @@ A Python library for creating serverless HTTP handlers for the Model Context Pro
 - Easy serverless MCP HTTP handler creation using AWS Lambda
 - Pluggable session management system
 - Built-in DynamoDB session backend support
+- Resource templates for parameterized resource URIs
 - Customizable authentication and authorization
 - Example implementations and tests
 

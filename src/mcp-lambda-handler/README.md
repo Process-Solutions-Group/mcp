@@ -6,6 +6,7 @@ A Python library for creating serverless HTTP handlers for the Model Context Pro
 
 - 🚀 Easy serverless MCP HTTP handler creation using AWS Lambda
 - 🔌 Pluggable session management system (NoOp or DynamoDB, or custom backends)
+- 🧩 Resource templates for parameterized resource URIs
 
 ## Quick Start
 
@@ -32,6 +33,36 @@ def lambda_handler(event, context):
     """AWS Lambda handler function."""
     return mcp.handle_request(event, context)
 ```
+
+## Resource Templates
+
+Register a URI template when one function should serve many resources. Clients list templates with `resources/templates/list` and read a concrete URI with `resources/read`.
+
+```python
+import json
+
+@mcp.resource_template(
+    uri_template="users://{user_id}/profile",
+    name="User Profile",
+    description="Profile for one user",
+    mime_type="application/json",
+)
+def get_user_profile(user_id: str) -> str:
+    """Return the profile for a user id taken from the URI."""
+    return json.dumps({"id": user_id})
+```
+
+A read of `users://ada/profile` calls `get_user_profile(user_id="ada")`. The response `uri` is the concrete URI the client requested. A static resource registered at that same URI is served instead of the template.
+
+Templates use simple `{var}` expansion:
+
+- Each `{var}` matches one path segment. It does not cross `/`, `?`, or `#`.
+- Captured values are percent-decoded.
+- `.`, `..`, and values that decode to a slash or backslash do not match.
+- Placeholder names must match the function parameter names.
+- Placeholders must be separated by a literal, such as `/`.
+- Operators such as `{+path}`, `{path*}`, and `{?q}` are rejected when the template is registered.
+- `resources/templates/list` returns every registered template and ignores pagination cursors, matching `resources/list`.
 
 ## Session Management
 

@@ -27,6 +27,7 @@ from awslabs.mcp_lambda_handler.types import (
     JSONRPCResponse,
     Resource,
     ResourceContent,
+    ResourceTemplate,
     ServerInfo,
     StaticResource,
     TextContent,
@@ -101,6 +102,7 @@ class MCPLambdaHandler:
         self.tools: Dict[str, Dict] = {}
         self.tool_implementations: Dict[str, Callable] = {}
         self.resources: Dict[str, Resource] = {}
+        self.resource_templates: Dict[str, ResourceTemplate] = {}
 
         # Configure session storage
         if session_store is None:
@@ -316,6 +318,98 @@ class MCPLambdaHandler:
             return func
 
         return decorator
+
+    def add_resource_template(self, template: ResourceTemplate) -> None:
+        """Add a resource template to the handler.
+
+        Args:
+            template: ResourceTemplate instance to add
+
+        Raises:
+            ValueError: If the template has no content function, or its
+                parameters do not match the URI template variables
+        """
+        if template._content_func is None:
+            raise ValueError('Resource template requires a content function')
+        self._validate_template_function(template._content_func, template.variable_names)
+        self.resource_templates[template.uri_template] = template
+
+    def resource_template(
+        self,
+        uri_template: str,
+        name: str,
+        description: Optional[str] = None,
+        mime_type: Optional[str] = None,
+    ):
+        """Decorator to register a function as a resource template provider.
+
+        The URI template uses simple ``{var}`` placeholders. Each placeholder
+        must match a parameter of the decorated function. The function is
+        called with the decoded URI values and should return the resource content.
+
+        Args:
+            uri_template: URI template with simple ``{var}`` placeholders
+            name: Display name for the template
+            description: Optional description of the template
+            mime_type: MIME type of the content (defaults to ``text/plain``)
+        """
+
+        def decorator(func: Callable):
+            template = ResourceTemplate(
+                uri_template=uri_template,
+                name=name,
+                description=description,
+                mime_type=mime_type or 'text/plain',
+                content_func=func,
+            )
+            self.add_resource_template(template)
+            return func
+
+        return decorator
+
+    def _validate_template_function(self, func: Callable, variable_names: List[str]) -> None:
+        """Ensure a template provider's parameters match its URI variables.
+
+        Args:
+            func: Content function that produces the resource text
+            variable_names: Placeholder names from the URI template
+
+        Raises:
+            ValueError: If the function uses ``*args`` or ``**kwargs``, or if its
+                parameter names do not match ``variable_names``
+        """
+        param_names = set()
+        for name, param in inspect.signature(func).parameters.items():
+            if param.kind in (
+                inspect.Parameter.VAR_POSITIONAL,
+                inspect.Parameter.VAR_KEYWORD,
+            ):
+                raise ValueError('Resource template functions cannot use *args or **kwargs')
+            param_names.add(name)
+
+        expected = set(variable_names)
+        if param_names != expected:
+            raise ValueError(
+                'Mismatch between URI template variables '
+                f'{sorted(expected)} and function parameters {sorted(param_names)}'
+            )
+
+    def _match_resource_template(
+        self, uri: str
+    ) -> Optional[tuple[ResourceTemplate, Dict[str, str]]]:
+        """Return the first registered template that matches ``uri``.
+
+        Args:
+            uri: Concrete resource URI from a ``resources/read`` request
+
+        Returns:
+            The matching template and its decoded variables, or None
+        """
+        for template in self.resource_templates.values():
+            params = template.match(uri)
+            if params is not None:
+                return template, params
+        return None
 
     def _create_error_response(
         self,
@@ -541,6 +635,16 @@ class MCPLambdaHandler:
                     {'resources': resources_list}, request.id, session_id
                 )
 
+            # Handle resources/templates/list request
+            if request.method == 'resources/templates/list':
+                logger.info('Handling resources/templates/list request')
+                templates_list = [
+                    template.model_dump() for template in self.resource_templates.values()
+                ]
+                return self._create_success_response(
+                    {'resourceTemplates': templates_list}, request.id, session_id
+                )
+
             # Handle resources/read request
             if request.method == 'resources/read':
                 if not request.params:
@@ -559,26 +663,44 @@ class MCPLambdaHandler:
                         session_id=session_id,
                     )
 
-                if resource_uri not in self.resources:
-                    return self._create_error_response(
-                        -32601,
-                        f'Resource not found: {resource_uri}',
-                        request.id,
-                        session_id=session_id,
-                    )
-
                 try:
-                    resource = self.resources[resource_uri]
+                    if resource_uri in self.resources:
+                        resource = self.resources[resource_uri]
 
-                    # Handle content resources that requires function calls
-                    if hasattr(resource, '_content_func') and resource._content_func is not None:
-                        content = resource._content_func()
-                        resource_content = ResourceContent(
-                            uri=resource_uri, mimeType=resource.mimeType, text=str(content)
-                        )
+                        # Handle content resources that requires function calls
+                        if (
+                            hasattr(resource, '_content_func')
+                            and resource._content_func is not None
+                        ):
+                            content = resource._content_func()
+                            resource_content = ResourceContent(
+                                uri=resource_uri, mimeType=resource.mimeType, text=str(content)
+                            )
+                        else:
+                            # Handle static resources (like FileResource)
+                            resource_content = resource.read_content()
                     else:
-                        # Handle static resources (like FileResource)
-                        resource_content = resource.read_content()
+                        matched = self._match_resource_template(resource_uri)
+                        if matched is None:
+                            return self._create_error_response(
+                                -32601,
+                                f'Resource not found: {resource_uri}',
+                                request.id,
+                                session_id=session_id,
+                            )
+                        template, params = matched
+                        content_func = template._content_func
+                        if content_func is None:
+                            return self._create_error_response(
+                                -32601,
+                                f'Resource not found: {resource_uri}',
+                                request.id,
+                                session_id=session_id,
+                            )
+                        content = content_func(**params)
+                        resource_content = ResourceContent(
+                            uri=resource_uri, mimeType=template.mimeType, text=str(content)
+                        )
 
                     return self._create_success_response(
                         {'contents': [resource_content.model_dump()]}, request.id, session_id
