@@ -15,8 +15,10 @@
 """Type definitions for MCP protocol."""
 
 import os
+import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import unquote
 
 
 @dataclass
@@ -279,3 +281,119 @@ class StaticResource(Resource):
 
     def read_content(self) -> ResourceContent:
         return ResourceContent(uri=self.uri, mimeType=self.mimeType, text=self.content)
+
+
+_SIMPLE_VAR = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+
+
+def _compile_uri_template(uri_template: str) -> tuple[List[str], 're.Pattern[str]']:
+    """Compile a simple ``{var}`` URI template into variable names and a matcher.
+
+    Args:
+        uri_template: URI template using simple ``{var}`` placeholders
+
+    Returns:
+        Variable names in order, and a pattern that matches one path segment per variable
+
+    Raises:
+        ValueError: If the template is unbalanced, has no placeholders, uses an
+            operator, repeats a variable, or places placeholders next to each other
+    """
+    if uri_template.count('{') != uri_template.count('}'):
+        raise ValueError(
+            'Invalid URI template: unbalanced braces. Only simple {var} expansion is supported.'
+        )
+
+    names: List[str] = []
+    parts: List[str] = []
+    cursor = 0
+    for match in re.finditer(r'\{([^{}]*)\}', uri_template):
+        name = match.group(1)
+        if _SIMPLE_VAR.fullmatch(name) is None:
+            raise ValueError(
+                f'Unsupported URI template placeholder {{{name}}}. '
+                'Only simple {var} expansion is supported.'
+            )
+        if name in names:
+            raise ValueError(f'Duplicate URI template variable: {name}')
+        if names and uri_template[cursor : match.start()] == '':
+            raise ValueError(
+                'URI template placeholders must be separated by a literal. '
+                'Only simple {var} expansion is supported.'
+            )
+        names.append(name)
+        parts.append(re.escape(uri_template[cursor : match.start()]))
+        parts.append('([^/?#]+)')
+        cursor = match.end()
+
+    if not names:
+        raise ValueError('uri_template must contain at least one {var} placeholder')
+
+    parts.append(re.escape(uri_template[cursor:]))
+    return names, re.compile('^' + ''.join(parts) + '$')
+
+
+class ResourceTemplate:
+    """Parameterized resource addressed by a simple URI template."""
+
+    def __init__(
+        self,
+        uri_template: str,
+        name: str,
+        description: Optional[str] = None,
+        mime_type: Optional[str] = None,
+        content_func: Optional[Callable[..., Any]] = None,
+    ):
+        """Initialize a ResourceTemplate.
+
+        Args:
+            uri_template: URI template with simple ``{var}`` placeholders
+            name: The display name for this template
+            description: Optional description of the template
+            mime_type: Optional MIME type shared by every matching resource
+            content_func: Function called with decoded URI values to produce content
+        """
+        self.uri_template = uri_template
+        self.name = name
+        self.description = description
+        self.mimeType = mime_type
+        self._content_func = content_func
+        self._variable_names, self._pattern = _compile_uri_template(uri_template)
+
+    @property
+    def variable_names(self) -> List[str]:
+        """Return placeholder names in template order."""
+        return list(self._variable_names)
+
+    def model_dump(self) -> Dict:
+        """Serialize this template for a ``resources/templates/list`` response."""
+        data: Dict[str, Any] = {'uriTemplate': self.uri_template, 'name': self.name}
+        if self.description:
+            data['description'] = self.description
+        if self.mimeType:
+            data['mimeType'] = self.mimeType
+        return data
+
+    def match(self, uri: str) -> Optional[Dict[str, str]]:
+        """Return decoded placeholder values when ``uri`` matches this template.
+
+        Each ``{var}`` captures one path segment and stops before ``?`` or ``#``.
+        ``.``, ``..``, and values that decode to a slash or backslash do not match.
+
+        Args:
+            uri: Concrete resource URI from a ``resources/read`` request
+
+        Returns:
+            Decoded variable values, or None when the URI does not match
+        """
+        found = self._pattern.fullmatch(uri)
+        if found is None:
+            return None
+
+        params: Dict[str, str] = {}
+        for name, raw in zip(self._variable_names, found.groups()):
+            value = unquote(raw)
+            if value in {'.', '..'} or '/' in value or '\\' in value:
+                return None
+            params[name] = value
+        return params

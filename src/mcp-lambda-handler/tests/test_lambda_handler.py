@@ -17,6 +17,7 @@ from awslabs.mcp_lambda_handler.types import (
     JSONRPCResponse,
     Resource,
     ResourceContent,
+    ResourceTemplate,
     ServerInfo,
     StaticResource,
     TextContent,
@@ -1531,3 +1532,288 @@ def test_multiple_resources_same_handler():
             assert 'Content' in content['text']
     finally:
         os.unlink(temp_path)
+
+
+def _read_resource(handler, uri):
+    """Send a resources/read request and return the Lambda response."""
+    req = {'jsonrpc': '2.0', 'id': 1, 'method': 'resources/read', 'params': {'uri': uri}}
+    return handler.handle_request(make_lambda_event(req), None)
+
+
+def test_resource_template_decorator_registers_template():
+    """Test that the resource template decorator registers a template."""
+    handler = MCPLambdaHandler('test-server')
+
+    @handler.resource_template(
+        uri_template='users://{user_id}/profile',
+        name='User Profile',
+        description='Profile for one user',
+        mime_type='application/json',
+    )
+    def get_user_profile(user_id: str) -> str:
+        return json.dumps({'id': user_id})
+
+    assert 'users://{user_id}/profile' in handler.resource_templates
+    template = handler.resource_templates['users://{user_id}/profile']
+    assert isinstance(template, ResourceTemplate)
+    assert template.name == 'User Profile'
+    assert template.description == 'Profile for one user'
+    assert template.mimeType == 'application/json'
+    assert template.variable_names == ['user_id']
+    assert template._content_func == get_user_profile
+
+
+def test_resource_template_default_mime_type():
+    """Test resource template decorator with the default MIME type."""
+    handler = MCPLambdaHandler('test-server')
+
+    @handler.resource_template(uri_template='item://{item_id}', name='Item')
+    def get_item(item_id: str) -> str:
+        return item_id
+
+    assert handler.resource_templates['item://{item_id}'].mimeType == 'text/plain'
+
+
+def test_add_resource_template():
+    """Test adding a resource template directly."""
+    handler = MCPLambdaHandler('test-server')
+
+    def get_item(item_id: str) -> str:
+        return item_id
+
+    template = ResourceTemplate(
+        uri_template='item://{item_id}',
+        name='Item',
+        content_func=get_item,
+    )
+    handler.add_resource_template(template)
+
+    assert handler.resource_templates['item://{item_id}'] is template
+
+
+def test_add_resource_template_requires_function():
+    """Test that a template without a content function is rejected."""
+    handler = MCPLambdaHandler('test-server')
+    template = ResourceTemplate(uri_template='item://{item_id}', name='Item')
+
+    with pytest.raises(ValueError, match='content function'):
+        handler.add_resource_template(template)
+
+
+def test_resource_template_last_registration_wins():
+    """Test that registering the same template URI replaces the provider."""
+    handler = MCPLambdaHandler('test-server')
+
+    @handler.resource_template(uri_template='item://{item_id}', name='Item')
+    def first(item_id: str) -> str:
+        return 'first'
+
+    @handler.resource_template(uri_template='item://{item_id}', name='Item')
+    def second(item_id: str) -> str:
+        return 'second'
+
+    resp = _read_resource(handler, 'item://abc')
+    body = json.loads(resp['body'])
+    assert body['result']['contents'][0]['text'] == 'second'
+
+
+def _reject_template(uri_template: str):
+    """Register a placeholder provider and return the handler decorator call."""
+    handler = MCPLambdaHandler('test-server')
+
+    def provider():
+        return 'ok'
+
+    return handler.resource_template(uri_template=uri_template, name='Bad')(provider)
+
+
+@pytest.mark.parametrize(
+    'uri_template,match',
+    [
+        ('users://all', 'at least one'),
+        ('users://{user_id', 'unbalanced braces'),
+        ('users://{+path}', 'Only simple'),
+        ('files://{path*}', 'Only simple'),
+        ('search://{?q}', 'Only simple'),
+        ('files://{id}/{id}', 'Duplicate'),
+        ('pair://{a}{b}', 'separated by a literal'),
+    ],
+)
+def test_resource_template_registration_rejects_invalid_templates(uri_template, match):
+    """Test that invalid URI templates fail at registration."""
+    with pytest.raises(ValueError, match=match):
+        _reject_template(uri_template)
+
+
+def test_resource_template_registration_rejects_parameter_mismatch():
+    """Test that template variables must match the provider parameters."""
+    handler = MCPLambdaHandler('test-server')
+
+    def get_user(user: str) -> str:
+        return user
+
+    with pytest.raises(ValueError, match='Mismatch'):
+        handler.resource_template(uri_template='users://{user_id}/profile', name='User')(get_user)
+
+
+def test_resource_template_rejects_varargs():
+    """Test that *args and **kwargs cannot fill template variables."""
+    handler = MCPLambdaHandler('test-server')
+
+    def provider(user_id: str, *args):
+        return user_id
+
+    with pytest.raises(ValueError, match=r'\*args or \*\*kwargs'):
+        handler.resource_template(uri_template='users://{user_id}', name='User')(provider)
+
+
+def test_handle_resource_templates_list():
+    """Test resources/templates/list returns registered templates only."""
+    handler = MCPLambdaHandler('test-server')
+    handler.add_resource(StaticResource(uri='static://test', name='Static Test', content='Hello'))
+
+    @handler.resource_template(
+        uri_template='users://{user_id}/profile',
+        name='User Profile',
+        description='Profile for one user',
+        mime_type='application/json',
+    )
+    def get_user_profile(user_id: str) -> str:
+        return user_id
+
+    req = {
+        'jsonrpc': '2.0',
+        'id': 1,
+        'method': 'resources/templates/list',
+        'params': {'cursor': 'ignored'},
+    }
+    resp = handler.handle_request(make_lambda_event(req), None)
+
+    assert resp['statusCode'] == 200
+    body = json.loads(resp['body'])
+    templates = body['result']['resourceTemplates']
+    assert templates == [
+        {
+            'uriTemplate': 'users://{user_id}/profile',
+            'name': 'User Profile',
+            'description': 'Profile for one user',
+            'mimeType': 'application/json',
+        }
+    ]
+    assert 'nextCursor' not in body['result']
+
+    list_resp = handler.handle_request(
+        make_lambda_event({'jsonrpc': '2.0', 'id': 1, 'method': 'resources/list'}), None
+    )
+    listed = json.loads(list_resp['body'])['result']['resources']
+    assert [resource['uri'] for resource in listed] == ['static://test']
+
+
+def test_handle_resource_templates_list_empty():
+    """Test resources/templates/list when no templates are registered."""
+    handler = MCPLambdaHandler('test-server')
+    req = {'jsonrpc': '2.0', 'id': 1, 'method': 'resources/templates/list'}
+    resp = handler.handle_request(make_lambda_event(req), None)
+
+    assert resp['statusCode'] == 200
+    body = json.loads(resp['body'])
+    assert body['result'] == {'resourceTemplates': []}
+
+
+def test_handle_resources_read_template_expands_variables():
+    """Test resources/read extracts multiple template variables."""
+    handler = MCPLambdaHandler('test-server')
+
+    @handler.resource_template(
+        uri_template='files://{bucket}/{key}',
+        name='File',
+        mime_type='text/plain',
+    )
+    def read_file(bucket: str, key: str) -> int:
+        return len(bucket) + len(key)
+
+    resp = _read_resource(handler, 'files://logs/2024.txt')
+    assert resp['statusCode'] == 200
+    content = json.loads(resp['body'])['result']['contents'][0]
+    assert content['uri'] == 'files://logs/2024.txt'
+    assert content['mimeType'] == 'text/plain'
+    assert content['text'] == '12'
+
+
+def test_handle_resources_read_template_percent_decoding():
+    """Test resources/read percent-decodes a template variable."""
+    handler = MCPLambdaHandler('test-server')
+
+    @handler.resource_template(uri_template='users://{user_id}/profile', name='User')
+    def get_user_profile(user_id: str) -> str:
+        return user_id
+
+    resp = _read_resource(handler, 'users://John%20Doe/profile')
+    content = json.loads(resp['body'])['result']['contents'][0]
+    assert content['text'] == 'John Doe'
+    assert content['uri'] == 'users://John%20Doe/profile'
+
+
+def test_handle_resources_read_template_order_and_static_precedence():
+    """Test first registered template wins, unless a static resource matches."""
+    handler = MCPLambdaHandler('test-server')
+
+    @handler.resource_template(uri_template='data://{name}/item', name='Named item')
+    def named_item(name: str) -> str:
+        return f'named:{name}'
+
+    @handler.resource_template(uri_template='data://{name}/{kind}', name='Any item')
+    def any_item(name: str, kind: str) -> str:
+        return f'any:{name}:{kind}'
+
+    resp = _read_resource(handler, 'data://widget/item')
+    assert json.loads(resp['body'])['result']['contents'][0]['text'] == 'named:widget'
+
+    handler.add_resource(
+        StaticResource(uri='data://widget/item', name='Static widget', content='static-widget')
+    )
+    resp = _read_resource(handler, 'data://widget/item')
+    assert json.loads(resp['body'])['result']['contents'][0]['text'] == 'static-widget'
+
+
+@pytest.mark.parametrize(
+    'uri',
+    [
+        'files://..',
+        'files://.',
+        'files://%2e%2e',
+        'files://foo%2Fbar',
+        'files://foo%5Cbar',
+        'files://a/b',
+        'files://report.txt?download=1',
+    ],
+)
+def test_handle_resources_read_template_rejects_unsafe_or_unmatched_uri(uri):
+    """Test that unsafe segments and non-matching URIs are not found."""
+    handler = MCPLambdaHandler('test-server')
+
+    @handler.resource_template(uri_template='files://{path}', name='File')
+    def read_file(path: str) -> str:
+        return path
+
+    resp = _read_resource(handler, uri)
+    assert resp['statusCode'] == 404
+    body = json.loads(resp['body'])
+    assert body['error']['code'] == -32601
+    assert f'Resource not found: {uri}' in body['error']['message']
+
+
+def test_handle_resources_read_template_exception():
+    """Test resources/read when a template provider raises."""
+    handler = MCPLambdaHandler('test-server')
+
+    @handler.resource_template(uri_template='item://{item_id}', name='Item')
+    def get_item(item_id: str) -> str:
+        raise RuntimeError('backend down')
+
+    resp = _read_resource(handler, 'item://abc')
+    assert resp['statusCode'] == 500
+    body = json.loads(resp['body'])
+    assert body['error']['code'] == -32603
+    assert 'Error reading resource' in body['error']['message']
+    assert body['errorContent'][0]['text'] == 'backend down'
