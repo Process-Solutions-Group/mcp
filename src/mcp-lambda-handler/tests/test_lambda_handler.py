@@ -1818,6 +1818,7 @@ def test_handle_resources_read_template_exception():
     assert 'Error reading resource' in body['error']['message']
     assert body['errorContent'][0]['text'] == 'backend down'
 
+
 # --- Prompt tests ---
 def test_prompt_decorator_registers_prompt():
     """Test that the prompt decorator registers a prompt."""

@@ -412,6 +412,7 @@ class MCPLambdaHandler:
             if params is not None:
                 return template, params
         return None
+
     def prompt(
         self,
         func: Optional[Callable] = None,
